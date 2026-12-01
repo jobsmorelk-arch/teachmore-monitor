@@ -1,5 +1,5 @@
 // teachmore.lk notice monitor
-// Checks the Department of Examinations, Ministry of Education and UGC for new notices.
+// Checks the Department of Examinations (news, online applications, results), Ministry of Education and UGC.
 // For each NEW notice it (1) sends a phone push via ntfy and (2) optionally creates a WordPress DRAFT.
 // Seen notices are stored in state.json, so each notice is reported only once.
 //
@@ -85,6 +85,33 @@ async function ugc() {
   return [...seen.values()];
 }
 
+// Online exam applications (onlineexams.gov.lk) – each open application is a "job" with an increasing number
+async function oex() {
+  const html = await get("https://onlineexams.gov.lk/index.php/welcome");
+  const seen = new Map();
+  for (const [, id, text] of html.matchAll(/href="https:\/\/onlineexams\.gov\.lk\/index\.php\/welcome\/job\/(\d+)"[^>]*>([\s\S]*?)<\/a>/g)) {
+    const title = clean(text);
+    if (!title || seen.has(id)) continue;
+    const url = `https://onlineexams.gov.lk/index.php/welcome/job/${id}`;
+    seen.set(id, { id: `oex-${id}`, source: "Online Exam Applications (DoE)", title, url, date: "", links: [{ label: "Apply / details", url }] });
+  }
+  return [...seen.values()];
+}
+
+// Results publishing (results.exams.gov.lk) – each published exam has an increasing examSessionId
+async function res() {
+  const html = await get("http://www.results.exams.gov.lk/home.htm");
+  const seen = new Map();
+  for (const [form] of html.matchAll(/<form[^>]+viewresultsforexam[\s\S]*?<\/form>/g)) {
+    const id = (form.match(/name="examSessionId" value="(\d+)"/) || [])[1];
+    const title = clean((form.match(/name="typeTitle" value="([^"]*)"/) || [])[1]);
+    if (!id || !title || seen.has(id)) continue;
+    const url = "http://www.results.exams.gov.lk/home.htm";
+    seen.set(id, { id: `res-${id}`, source: "Exam Results Released (DoE)", title: `Results: ${title}`, url, date: "", links: [{ label: "Check results", url }] });
+  }
+  return [...seen.values()];
+}
+
 // ── Actions ────────────────────────────────────────────────────────────────
 async function notify(n) {
   const topic = process.env.NTFY_TOPIC;
@@ -146,7 +173,7 @@ for (const id of Object.keys(state.seen)) {
   state.max[src] = Math.max(state.max[src] || 0, num(id));
 }
 
-for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc]]) {
+for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc], ["OEX", oex], ["RES", res]]) {
   let items = [];
   try {
     items = await fn();
@@ -156,12 +183,13 @@ for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc]]) {
     continue; // one site down must not stop the others
   }
   const src = name.toLowerCase();
+  const newSource = !(src in state.max); // a source added later: record silently on its first check
   const highWater = state.max[src] || 0;
   for (const n of items) {
     if (!n.title || state.seen[n.id]) continue;
     state.seen[n.id] = new Date().toISOString();
     state.max[src] = Math.max(state.max[src] || 0, num(n.id));
-    if (firstRun || SKIP.test(n.title)) continue; // first run only records what already exists
+    if (firstRun || newSource || SKIP.test(n.title)) continue; // first check only records what already exists
     if (num(n.id) <= highWater) continue; // an older notice that just became visible – not new
     newCount++;
     console.log(`NEW ${n.id}: ${n.title}`);

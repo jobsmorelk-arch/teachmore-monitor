@@ -1,0 +1,160 @@
+// teachmore.lk notice monitor
+// Checks the Department of Examinations, Ministry of Education and UGC for new notices.
+// For each NEW notice it (1) sends a phone push via ntfy and (2) optionally creates a WordPress DRAFT.
+// Seen notices are stored in state.json, so each notice is reported only once.
+//
+// Environment (GitHub Actions secrets):
+//   NTFY_TOPIC         required – your private ntfy topic name (long random text)
+//   WP_USER            optional – WordPress username (for drafts)
+//   WP_APP_PASSWORD    optional – WordPress Application Password (for drafts)
+//   DRY_RUN=1          optional – print what would happen, send nothing
+import { readFile, writeFile } from "node:fs/promises";
+
+const STATE_FILE = new URL("./state.json", import.meta.url);
+const UA = "Mozilla/5.0 (compatible; teachmore-monitor/1.0)";
+const SITE = "https://1teachmore.lk";
+const DRY = process.env.DRY_RUN === "1";
+// Notices whose titles match this are ignored (procurement noise)
+const SKIP = /procurement|tender|bid[s]?\b|quotation|refurbishment|supply of|purchase of|lease/i;
+
+const clean = (s = "") =>
+  String(s)
+    .replace(/<!\[CDATA\[|\]\]>/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&").replace(/&#8211;|&ndash;/g, "–").replace(/&#8217;|&rsquo;/g, "’")
+    .replace(/&quot;/g, '"').replace(/&#039;|&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n))
+    .replace(/\s+/g, " ").trim();
+
+async function get(url, timeoutMs = 45000) {
+  // ugc.ac.lk sends broken gzip data, so ask every site for uncompressed pages
+  const res = await fetch(url, { headers: { "User-Agent": UA, "Accept-Encoding": "identity" }, signal: AbortSignal.timeout(timeoutMs) });
+  // ugc.ac.lk also answers 500 but still sends the full page, so accept any body
+  return res.text();
+}
+
+// ── Sources ────────────────────────────────────────────────────────────────
+async function doe() {
+  const base = "https://www.doenets.lk";
+  const json = JSON.parse(await get(`${base}/cms/api/resources?isEnabled=1&rowCount=15&type=NEWS`));
+  return json.resources.map((r) => {
+    const links = [];
+    for (const l of r.links || [])
+      for (const [lang, path] of Object.entries(l.link || {}))
+        if (path) links.push({ label: `PDF (${({ en: "English", si: "Sinhala", ta: "Tamil" })[lang] || lang})`, url: path.startsWith("http") ? path : base + path });
+    return {
+      id: `doe-${r.id}`,
+      source: "Department of Examinations",
+      title: clean(r.title?.en || r.title?.si || r.title?.ta),
+      titleSi: clean(r.title?.si),
+      titleTa: clean(r.title?.ta),
+      url: links[0]?.url || base,
+      date: r.created_date,
+      links,
+    };
+  });
+}
+
+async function moe() {
+  const xml = await get("https://moe.gov.lk/en/feed/");
+  return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map(([, it]) => {
+    const tag = (t) => clean((it.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`)) || [])[1]);
+    const guid = tag("guid");
+    return {
+      id: `moe-${(guid.match(/p=(\d+)/) || [])[1] || guid}`,
+      source: "Ministry of Education",
+      title: tag("title"),
+      url: tag("link"),
+      date: tag("pubDate"),
+      links: [{ label: "Notice page", url: tag("link") }],
+    };
+  });
+}
+
+async function ugc() {
+  const base = "https://www.ugc.ac.lk";
+  const html = await get(`${base}/`);
+  const seen = new Map();
+  for (const m of html.matchAll(/<a[^>]+href="(\/index\.php\?option=com_content&amp;view=article&amp;id=(\d+)[^"]*)"[^>]*>([\s\S]*?)<\/a>/g)) {
+    const [, href, id, text] = m;
+    const title = clean(text);
+    if (!title || seen.has(id)) continue;
+    const url = base + href.replace(/&amp;/g, "&");
+    seen.set(id, { id: `ugc-${id}`, source: "University Grants Commission", title, url, date: "", links: [{ label: "Notice page", url }] });
+  }
+  return [...seen.values()];
+}
+
+// ── Actions ────────────────────────────────────────────────────────────────
+async function notify(n) {
+  const topic = process.env.NTFY_TOPIC;
+  if (!topic) throw new Error("NTFY_TOPIC is not set");
+  const body = {
+    topic,
+    title: `🆕 ${n.source}`,
+    message: [n.title, n.titleTa, n.titleSi].filter(Boolean).join("\n"),
+    click: n.url,
+    tags: ["mega"],
+    priority: 4,
+    actions: n.draftUrl ? [{ action: "view", label: "Open draft", url: n.draftUrl }] : undefined,
+  };
+  if (DRY) return console.log("  [dry] ntfy:", body.title, "|", n.title);
+  const res = await fetch("https://ntfy.sh/", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!res.ok) console.warn("  ntfy failed:", res.status, await res.text());
+}
+
+async function draft(n) {
+  const { WP_USER, WP_APP_PASSWORD } = process.env;
+  if (!WP_USER || !WP_APP_PASSWORD) return null;
+  const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  const content = [
+    `<p><strong>⚠️ AUTO-DRAFT – not for publishing as is.</strong> Source notice found by the teachmore.lk monitor. Send the PDF/notice to Claude to write the full article, then replace this text.</p>`,
+    `<ul><li><strong>Source:</strong> ${esc(n.source)}</li>${n.date ? `<li><strong>Published:</strong> ${esc(n.date)}</li>` : ""}`,
+    `<li><strong>English:</strong> ${esc(n.title)}</li>${n.titleSi ? `<li><strong>Sinhala:</strong> ${esc(n.titleSi)}</li>` : ""}${n.titleTa ? `<li><strong>Tamil:</strong> ${esc(n.titleTa)}</li>` : ""}</ul>`,
+    `<p>${n.links.map((l) => `<a href="${esc(l.url)}">${esc(l.label)}</a>`).join(" · ")}</p>`,
+  ].join("\n");
+  if (DRY) return console.log("  [dry] wp draft:", n.title), null;
+  const res = await fetch(`${SITE}/wp-json/wp/v2/posts`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": UA,
+      Authorization: "Basic " + Buffer.from(`${WP_USER}:${WP_APP_PASSWORD}`).toString("base64"),
+    },
+    body: JSON.stringify({ title: `[DRAFT] ${n.title}`, content, status: "draft" }),
+  });
+  if (!res.ok) {
+    console.warn("  wp draft failed:", res.status, (await res.text()).slice(0, 200));
+    return null;
+  }
+  const post = await res.json();
+  return `${SITE}/wp-admin/post.php?post=${post.id}&action=edit`;
+}
+
+// ── Main ───────────────────────────────────────────────────────────────────
+const state = JSON.parse(await readFile(STATE_FILE, "utf8").catch(() => '{"seen":{}}'));
+const firstRun = Object.keys(state.seen).length === 0;
+let newCount = 0;
+
+for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc]]) {
+  let items = [];
+  try {
+    items = await fn();
+    console.log(`${name}: ${items.length} items`);
+  } catch (e) {
+    console.warn(`${name}: check failed – ${e.message}`);
+    continue; // one site down must not stop the others
+  }
+  for (const n of items) {
+    if (!n.title || state.seen[n.id]) continue;
+    state.seen[n.id] = new Date().toISOString();
+    if (firstRun || SKIP.test(n.title)) continue; // first run only records what already exists
+    newCount++;
+    console.log(`NEW ${n.id}: ${n.title}`);
+    n.draftUrl = await draft(n).catch((e) => (console.warn("  draft error:", e.message), null));
+    await notify(n).catch((e) => console.warn("  notify error:", e.message));
+  }
+}
+
+if (!DRY) await writeFile(STATE_FILE, JSON.stringify(state, null, 1) + "\n");
+console.log(firstRun ? "First run: existing notices recorded, no alerts sent." : `Done – ${newCount} new notice(s).`);

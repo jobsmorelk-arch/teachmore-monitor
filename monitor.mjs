@@ -198,5 +198,30 @@ for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc], ["OEX", oex]
   }
 }
 
+// ── Dated reminders (reminders.json) ──────────────────────────────────────
+// Each reminder is sent once, on or after its date (Sri Lanka time).
+const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+const reminders = JSON.parse(await readFile(new URL("./reminders.json", import.meta.url), "utf8").catch(() => "[]"));
+state.reminded ??= {};
+for (const r of reminders) {
+  if (!r.id || !r.date || r.date > today || state.reminded[r.id]) continue;
+  console.log(`REMINDER ${r.id}: ${r.title}`);
+  try {
+    if (DRY) console.log("  [dry] ntfy reminder:", r.title);
+    else {
+      const topic = process.env.NTFY_TOPIC;
+      const res = await fetch("https://ntfy.sh/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic, title: r.title, message: r.message, click: r.url, tags: ["alarm_clock"], priority: 4 }),
+      });
+      if (!res.ok) throw new Error(`ntfy ${res.status}`);
+    }
+    state.reminded[r.id] = new Date().toISOString();
+  } catch (e) {
+    console.warn("  reminder failed:", e.message); // not marked as sent, so it retries next run
+  }
+}
+
 if (!DRY) await writeFile(STATE_FILE, JSON.stringify(state, null, 1) + "\n");
 console.log(firstRun ? "First run: existing notices recorded, no alerts sent." : `Done – ${newCount} new notice(s).`);

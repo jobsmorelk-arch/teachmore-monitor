@@ -1,0 +1,38 @@
+name: Notice monitor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may delay runs by a few minutes)
+  workflow_dispatch:          # "Run workflow" button for a manual check
+
+permissions:
+  contents: write             # needed to save state.json
+
+concurrency:
+  group: notice-monitor
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check DoE, MoE and UGC
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          WP_USER: ${{ secrets.WP_USER }}
+          WP_APP_PASSWORD: ${{ secrets.WP_APP_PASSWORD }}
+        run: node monitor.mjs
+      - name: Save state
+        run: |
+          if ! git diff --quiet state.json; then
+            git config user.name "notice-monitor"
+            git config user.email "notice-monitor@users.noreply.github.com"
+            git add state.json
+            git commit -m "Update seen notices"
+            git push
+          fi

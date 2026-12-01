@@ -136,6 +136,16 @@ const state = JSON.parse(await readFile(STATE_FILE, "utf8").catch(() => '{"seen"
 const firstRun = Object.keys(state.seen).length === 0;
 let newCount = 0;
 
+// High-water mark per source: all three sites number their notices with increasing IDs.
+// Only an ID ABOVE the highest one already seen counts as new. This stops false alarms
+// when a site shows a different (rotating) set of OLD notices – e.g. the UGC homepage.
+const num = (id) => Number(String(id).split("-")[1]) || 0;
+state.max ??= {};
+for (const id of Object.keys(state.seen)) {
+  const src = id.split("-")[0];
+  state.max[src] = Math.max(state.max[src] || 0, num(id));
+}
+
 for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc]]) {
   let items = [];
   try {
@@ -145,10 +155,14 @@ for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc]]) {
     console.warn(`${name}: check failed – ${e.message}`);
     continue; // one site down must not stop the others
   }
+  const src = name.toLowerCase();
+  const highWater = state.max[src] || 0;
   for (const n of items) {
     if (!n.title || state.seen[n.id]) continue;
     state.seen[n.id] = new Date().toISOString();
+    state.max[src] = Math.max(state.max[src] || 0, num(n.id));
     if (firstRun || SKIP.test(n.title)) continue; // first run only records what already exists
+    if (num(n.id) <= highWater) continue; // an older notice that just became visible – not new
     newCount++;
     console.log(`NEW ${n.id}: ${n.title}`);
     n.draftUrl = await draft(n).catch((e) => (console.warn("  draft error:", e.message), null));

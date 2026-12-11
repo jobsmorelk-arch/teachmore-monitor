@@ -1,5 +1,6 @@
 // teachmore.lk notice monitor
-// Checks the Department of Examinations (news, online applications, results), Ministry of Education and UGC.
+// Checks the Department of Examinations (news, exam calendars/timetables, online applications, results),
+// Ministry of Education and UGC.
 // For each NEW notice it (1) sends a phone push via ntfy and (2) optionally creates a WordPress DRAFT.
 // Seen notices are stored in state.json, so each notice is reported only once.
 //
@@ -7,13 +8,18 @@
 //   NTFY_TOPIC         required – your private ntfy topic name (long random text)
 //   WP_USER            optional – WordPress username (for drafts)
 //   WP_APP_PASSWORD    optional – WordPress Application Password (for drafts)
-//   DRY_RUN=1          optional – print what would happen, send nothing
+//   DRY_RUN=1          optional – print what would happen, send nothing, save nothing
+//   SEED=1             optional – record everything now on the sites as seen, send nothing
 import { readFile, writeFile } from "node:fs/promises";
 
 const STATE_FILE = new URL("./state.json", import.meta.url);
 const UA = "Mozilla/5.0 (compatible; teachmore-monitor/1.0)";
 const SITE = "https://1teachmore.lk";
 const DRY = process.env.DRY_RUN === "1";
+const SEED = process.env.SEED === "1";
+const DAY = 24 * 3600 * 1000;
+const MAX_AGE = 14 * DAY;      // a notice with a date is new only if it is at most this old
+const FAIL_ALERT = 1 * DAY;    // warn once when a site could not be checked for this long
 // Notices whose titles match this are ignored (procurement noise)
 const SKIP = /procurement|tender|bid[s]?\b|quotation|refurbishment|supply of|purchase of|lease/i;
 
@@ -34,41 +40,49 @@ async function get(url, timeoutMs = 45000) {
 }
 
 // ── Sources ────────────────────────────────────────────────────────────────
-async function doe() {
+async function doeList(type, prefix, source) {
   const base = "https://www.doenets.lk";
-  const json = JSON.parse(await get(`${base}/cms/api/resources?isEnabled=1&rowCount=15&type=NEWS`));
+  const json = JSON.parse(await get(`${base}/cms/api/resources?isEnabled=1&rowCount=15&type=${type}`));
   return json.resources.map((r) => {
     const links = [];
     for (const l of r.links || [])
       for (const [lang, path] of Object.entries(l.link || {}))
-        if (path) links.push({ label: `PDF (${({ en: "English", si: "Sinhala", ta: "Tamil" })[lang] || lang})`, url: path.startsWith("http") ? path : base + path });
+        if (path) links.push({ label: `PDF (${({ en: "English", si: "Sinhala", ta: "Tamil" })[lang] || lang})`, url: encodeURI(path.startsWith("http") ? path : base + path) });
+    // Many titles are only "Special Notice"; the description says which exam it is
+    const full = (lang) => [clean(r.title?.[lang]), clean(r.description?.[lang]).slice(0, 250)].filter(Boolean).join(" – ");
     return {
-      id: `doe-${r.id}`,
-      source: "Department of Examinations",
-      title: clean(r.title?.en || r.title?.si || r.title?.ta),
-      titleSi: clean(r.title?.si),
-      titleTa: clean(r.title?.ta),
+      id: `${prefix}-${r.id}`,
+      source,
+      title: full("en") || full("si") || full("ta"),
+      titleSi: full("si"),
+      titleTa: full("ta"),
       url: links[0]?.url || base,
       date: r.created_date,
       links,
     };
   });
 }
+const doe = () => doeList("NEWS", "doe", "Department of Examinations");
+const exc = () => doeList("EXCA", "exc", "Exam Calendar / Timetable (DoE)");
 
+// WordPress JSON gives a reliable ID for every post. (The RSS feed has no ID for many posts.)
 async function moe() {
-  const xml = await get("https://moe.gov.lk/en/feed/");
-  return [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map(([, it]) => {
-    const tag = (t) => clean((it.match(new RegExp(`<${t}[^>]*>([\\s\\S]*?)</${t}>`)) || [])[1]);
-    const guid = tag("guid");
-    return {
-      id: `moe-${(guid.match(/p=(\d+)/) || [])[1] || guid}`,
-      source: "Ministry of Education",
-      title: tag("title"),
-      url: tag("link"),
-      date: tag("pubDate"),
-      links: [{ label: "Notice page", url: tag("link") }],
-    };
-  });
+  const text = await get("https://moe.gov.lk/en/wp-json/wp/v2/posts?per_page=15&_fields=id,date_gmt,link,title");
+  let posts;
+  try {
+    posts = JSON.parse(text);
+  } catch {
+    throw new Error(`no JSON from moe.gov.lk, got: ${clean(text).slice(0, 120) || "empty page"}`);
+  }
+  if (!Array.isArray(posts)) throw new Error(`moe.gov.lk refused: ${posts?.message || "unknown"}`);
+  return posts.map((p) => ({
+    id: `moe-${p.id}`,
+    source: "Ministry of Education",
+    title: clean(p.title?.rendered),
+    url: p.link,
+    date: p.date_gmt + "Z",
+    links: [{ label: "Notice page", url: p.link }],
+  }));
 }
 
 async function ugc() {
@@ -125,9 +139,10 @@ async function notify(n) {
     priority: 4,
     actions: n.draftUrl ? [{ action: "view", label: "Open draft", url: n.draftUrl }] : undefined,
   };
-  if (DRY) return console.log("  [dry] ntfy:", body.title, "|", n.title);
+  if (DRY) return console.log("  [dry] ntfy:", body.title, "|", n.title), true;
   const res = await fetch("https://ntfy.sh/", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!res.ok) console.warn("  ntfy failed:", res.status, await res.text());
+  return res.ok;
 }
 
 async function draft(n) {
@@ -163,38 +178,56 @@ const state = JSON.parse(await readFile(STATE_FILE, "utf8").catch(() => '{"seen"
 const firstRun = Object.keys(state.seen).length === 0;
 let newCount = 0;
 
-// High-water mark per source: all three sites number their notices with increasing IDs.
-// Only an ID ABOVE the highest one already seen counts as new. This stops false alarms
-// when a site shows a different (rotating) set of OLD notices – e.g. the UGC homepage.
+// What counts as new:
+//  - notices with a date (DoE, MoE): not seen before and at most 14 days old. Their IDs are given when
+//    the draft is made, so a notice published later can have a LOWER number than one already seen.
+//  - notices without a date (UGC, applications, results): only an ID ABOVE the highest one already seen.
+//    This stops false alarms when the UGC homepage shows a rotating set of OLD notices.
 const num = (id) => Number(String(id).split("-")[1]) || 0;
 state.max ??= {};
+state.failing ??= {};
+const HOME = { doe: "https://www.doenets.lk/news", exc: "https://www.doenets.lk/examcalendar", moe: "https://moe.gov.lk/en/", ugc: "https://www.ugc.ac.lk/", oex: "https://onlineexams.gov.lk/", res: "http://www.results.exams.gov.lk/home.htm" };
 for (const id of Object.keys(state.seen)) {
   const src = id.split("-")[0];
   state.max[src] = Math.max(state.max[src] || 0, num(id));
 }
 
-for (const [name, fn] of [["DoE", doe], ["MoE", moe], ["UGC", ugc], ["OEX", oex], ["RES", res]]) {
+for (const [name, fn] of [["DoE", doe], ["EXC", exc], ["MoE", moe], ["UGC", ugc], ["OEX", oex], ["RES", res]]) {
+  const src = name.toLowerCase();
   let items = [];
   try {
     items = await fn();
     console.log(`${name}: ${items.length} items`);
+    // an empty list is normal only for online applications; elsewhere the page was blocked or has changed
+    if (!items.length && src !== "oex") throw new Error("page opened but no notices were found");
+    delete state.failing[src];
   } catch (e) {
     console.warn(`${name}: check failed – ${e.message}`);
+    const f = (state.failing[src] ??= { since: new Date().toISOString() });
+    if (!f.alerted && !SEED && Date.now() - Date.parse(f.since) >= FAIL_ALERT) {
+      const ok = await notify({ source: `⚠️ Monitor: ${name} not checked`, title: `The monitor could not read ${name} since ${f.since.slice(0, 10)}. Check that site by hand. Reason: ${e.message}`, url: HOME[src] })
+        .catch((err) => (console.warn("  notify error:", err.message), false));
+      if (ok) f.alerted = true;
+    }
     continue; // one site down must not stop the others
   }
-  const src = name.toLowerCase();
   const newSource = !(src in state.max); // a source added later: record silently on its first check
   const highWater = state.max[src] || 0;
   for (const n of items) {
     if (!n.title || state.seen[n.id]) continue;
     state.seen[n.id] = new Date().toISOString();
     state.max[src] = Math.max(state.max[src] || 0, num(n.id));
-    if (firstRun || newSource || SKIP.test(n.title)) continue; // first check only records what already exists
-    if (num(n.id) <= highWater) continue; // an older notice that just became visible – not new
+    if (SEED || firstRun || newSource || SKIP.test(n.title)) continue; // first check only records what already exists
+    const published = Date.parse(n.date || "");
+    if (published ? Date.now() - published > MAX_AGE : num(n.id) <= highWater) continue; // an older notice – not new
     newCount++;
     console.log(`NEW ${n.id}: ${n.title}`);
     n.draftUrl = await draft(n).catch((e) => (console.warn("  draft error:", e.message), null));
-    await notify(n).catch((e) => console.warn("  notify error:", e.message));
+    const sent = await notify(n).catch((e) => (console.warn("  notify error:", e.message), false));
+    if (!sent && !n.draftUrl) { // not delivered: forget it, so the next run tries again
+      delete state.seen[n.id];
+      state.max[src] = highWater;
+    }
   }
 }
 
@@ -204,7 +237,7 @@ const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10
 const reminders = JSON.parse(await readFile(new URL("./reminders.json", import.meta.url), "utf8").catch(() => "[]"));
 state.reminded ??= {};
 for (const r of reminders) {
-  if (!r.id || !r.date || r.date > today || state.reminded[r.id]) continue;
+  if (SEED || !r.id || !r.date || r.date > today || state.reminded[r.id]) continue;
   console.log(`REMINDER ${r.id}: ${r.title}`);
   try {
     if (DRY) console.log("  [dry] ntfy reminder:", r.title);
